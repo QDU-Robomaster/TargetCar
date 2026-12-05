@@ -1,10 +1,31 @@
-# Gimbal
-
+# Target
 云台控制模块：pitch / yaw 两轴的角度环与角速度环闭环控制 / Gimbal control Module with cascaded angle and angular-velocity loops on the pitch and yaw axes
 
 ## 1. 模块作用 / Purpose
 
-构造时，Gimbal 创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
+构造时，Target创建线程 `GimbalThread`（栈深 `param.task_stack_depth`，优先级 `param.thread_priority`）。线程订阅云台命令、姿态欧拉角和角速度三个 Topic，每轮依次刷新电机反馈、解析命令、计算并下发输出，然后休眠 2 ms。
+/*
+单个线程没什么用，
+优先级决定cpu先给谁用,高优先级只要处于"就绪"状态"(没在sleep,没在等数据)，就立刻抢占低优先级，同优先级之间轮流跑，低优先级只在高优先级sleep都sleep/阻塞时才有机会
+线程：单片机里同时存在的一条执行路径，每条路里面有一个循环在跑
+核心： 多个循环，各有栈，靠sleep让出cpu
+为什么不用多个中断，因为中断只能做“很短的事情”，长时间逻辑放中断里面会出事
+//中断的限制
+不能阻塞：不能 Sleep、不能等 CAN、不能做长循环
+会挡住其他中断：同优先级或更低的都排队，系统响应变慢
+没有独立栈：共用当前任务栈，容易冲掉数据
+不好调试：断点、打印基本不能用
+//线程的优势
+可以 Sleep、可以等数据、可以写几百行逻辑
+独立的栈，互不干扰
+调度器帮你排优先级，不用手写中断嵌套
+//标准做法：中断只"收事件"，线程来"干活"
+CAN 中断 → 把一帧塞进队列 → 立即返回
+控制线程 → 从队列取数据 → 解析、算 PID、发指令
+//队列：队列 = 线程之间传数据的 FIFO 缓冲区。
+基本行为：发送方把数据放进去（入队）;接收方从另一头取出（出队）;先进先出，像排队买饭
+解决的三个问题:1. 传数据：一个线程收 CAN 帧，另一个线程处理;2. 解耦速度：发送快、接收慢时，数据先存着，不丢;3. 线程安全：不用自己加锁
+*/
 
 控制以 IMU 欧拉角为角度反馈、IMU 角速度为角速度反馈，两轴各有一组角度环与角速度环。pitch 输出由转动惯量前馈（`j_pit`）、角速度环和重力补偿 `-pit_lc · sin(pitch + pit_theta)` 组成；yaw 输出由转动惯量前馈（`j_yaw`）、角速度环和阻尼项 `yaw_k · yaw 电机角速度` 组成。两轴输出均以力矩模式下发给电机。
 
@@ -132,64 +153,29 @@ An instance written by `xrobot instance add QDU-Robomaster/Gimbal`, with the dep
 
 ```yaml
 modules:
-  - module: QDU-Robomaster/Gimbal
-    id: gimbal
+  - module: QDU-Robomaster/TargetCar
+    id: TarCar
     args:
-      - cmd: cmd
-      - motor_pit: motor_pit
       - motor_yaw: motor_yaw
-      - referee: '&ref'
+      - motor_slide: motor_slide
       - param:
           task_stack_depth: 1536
-          pid_yaw_angle:
+          pid_yaw:
             k: 1.0f
-            p: 14.0f
-            i: 0.0f
+            p: 0.0007f
+            i: 0.01f
             d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: true
-          pid_yaw_omega:
-            k: 1.0f
-            p: 4.8f
-            i: 0.0f
-            d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
+            i_limit: 0.5f
+            out_limit: 0.8f
             cycle: false
-          pid_pit_angle:
+          pid_slide:
             k: 1.0f
-            p: 13.5f
-            i: 0.0f
+            p: 0.0008f
+            i: 0.01f
             d: 0.0f
-            i_limit: 0.0f
-            out_limit: 0.0f
-            cycle: true
-          pid_pit_omega:
-            k: 1.0f
-            p: 3.58f
-            i: 0.0f
-            d: 0.01f
-            i_limit: 0.0f
-            out_limit: 0.0f
+            i_limit: 0.1f
+            out_limit: 0.5f
             cycle: false
-          pit_max_angle: 0.16f
-          pit_min_angle: 5.75f
-          pit_lc: 0.0f
-          pit_theta: 0.0f
-          yaw_k: 0.0f
-          j_pit: 0.005f
-          j_yaw: 0.03f
-          pit_zero: 5.75f
-          yaw_zero: 2.8879559f
-          patrol_range: 0.0f
-          patrol_omega: 0.0f
-          reverse_flag: true
-          thread_priority: LibXR::Thread::Priority::HIGH
-          euler_topic_name: "gimbal_euler"
-          gyro_topic_name: "gimbal_gyro"
-          gimbal_cmd_topic_name: "gimbal_cmd"
-```
 
 `cmd` 取自 `QDU-Robomaster/CMD` 实例，`motor_pit` 与 `motor_yaw` 取自实现 `Motor` 接口的电机实例（该配置中分别为 `QDU-Robomaster/RMMotor` 与 `QDU-Robomaster/DMMotor` 实例），它们须在本实例之前列出。`referee` 填 `nullptr`，或填 `QDU-Robomaster/Referee` 实例；指针依赖写成 `'&id'`。
 
